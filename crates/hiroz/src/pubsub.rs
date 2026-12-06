@@ -65,6 +65,20 @@ fn cache_depth_from_history(history: QosHistory) -> usize {
     }
 }
 
+/// Zenoh congestion control for a publisher with this QoS.
+///
+/// Mirrors rmw_zenoh_cpp's `rmw_publisher_data.cpp`: `Block` only for
+/// `Reliable` with `KeepAll`, otherwise `Drop`, so a reader that stops
+/// draining its link cannot stall a keep-last writer.
+pub(crate) fn congestion_control(
+    qos: &hiroz_protocol::qos::QosProfile,
+) -> zenoh::qos::CongestionControl {
+    match (qos.reliability, qos.history) {
+        (QosReliability::Reliable, QosHistory::KeepAll) => zenoh::qos::CongestionControl::Block,
+        _ => zenoh::qos::CongestionControl::Drop,
+    }
+}
+
 /// Apply hiroz TransientLocal QoS to an `AdvancedPublisherBuilder`.
 ///
 /// Mirrors rmw_zenoh_cpp's `rmw_publisher_data.cpp`: enables
@@ -341,17 +355,12 @@ where
         // Map QoS to Zenoh publisher settings
         let mut pub_builder = self.session.declare_publisher(key_expr);
 
-        // Map reliability: Reliable uses Block, BestEffort uses Drop
-        match self.entity.qos.reliability {
-            QosReliability::Reliable => {
-                pub_builder = pub_builder.congestion_control(zenoh::qos::CongestionControl::Block);
-                debug!("[PUB] QoS: Reliable (Block)");
-            }
-            QosReliability::BestEffort => {
-                pub_builder = pub_builder.congestion_control(zenoh::qos::CongestionControl::Drop);
-                debug!("[PUB] QoS: BestEffort (Drop)");
-            }
-        }
+        let congestion = congestion_control(&self.entity.qos);
+        pub_builder = pub_builder.congestion_control(congestion);
+        debug!(
+            "[PUB] QoS: {:?} ({:?})",
+            self.entity.qos.reliability, congestion
+        );
 
         // Build an AdvancedPublisher and apply TransientLocal config if needed.
         let pub_builder = pub_builder.advanced();
@@ -1350,5 +1359,75 @@ mod tests {
             qos: Default::default(),
         };
         assert_eq!(entity.topic, "/my_topic");
+    }
+
+    // -----------------------------------------------------------------------
+    // Congestion control matches rmw_zenoh_cpp: Block only for Reliable +
+    // KeepAll
+    // -----------------------------------------------------------------------
+
+    #[test]
+    fn test_publisher_congestion_control_matches_rmw_zenoh() {
+        use crate::lifecycle::msgs::LcTransitionEvent;
+        use crate::qos::{QosDurability, QosHistory, QosReliability};
+        use std::num::NonZeroUsize;
+        use zenoh::qos::CongestionControl;
+
+        let ctx = crate::context::ZContextBuilder::default()
+            .disable_multicast_scouting()
+            .build()
+            .unwrap();
+        let node = ctx.create_node("congestion_probe").build().unwrap();
+        let keep_last = QosHistory::KeepLast(NonZeroUsize::new(1).unwrap());
+        let cases = [
+            (
+                QosReliability::Reliable,
+                keep_last,
+                QosDurability::Volatile,
+                CongestionControl::Drop,
+            ),
+            (
+                QosReliability::Reliable,
+                keep_last,
+                QosDurability::TransientLocal,
+                CongestionControl::Drop,
+            ),
+            (
+                QosReliability::Reliable,
+                QosHistory::KeepAll,
+                QosDurability::Volatile,
+                CongestionControl::Block,
+            ),
+            (
+                QosReliability::BestEffort,
+                keep_last,
+                QosDurability::Volatile,
+                CongestionControl::Drop,
+            ),
+            (
+                QosReliability::BestEffort,
+                QosHistory::KeepAll,
+                QosDurability::Volatile,
+                CongestionControl::Drop,
+            ),
+        ];
+        for (i, (reliability, history, durability, expected)) in cases.into_iter().enumerate() {
+            let qos = QosProfile {
+                reliability,
+                history,
+                durability,
+                ..Default::default()
+            };
+            let publisher = node
+                .create_pub::<LcTransitionEvent>(&format!("/congestion_{i}"))
+                .with_qos(qos)
+                .build()
+                .unwrap();
+            assert_eq!(
+                publisher.inner.congestion_control(),
+                expected,
+                "{reliability:?} {history:?} {durability:?}"
+            );
+        }
     }
 }

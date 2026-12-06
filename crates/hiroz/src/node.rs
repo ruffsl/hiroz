@@ -576,12 +576,11 @@ impl ZNode {
         type_hash: &str,
         qos: Option<crate::qos::QosProfile>,
     ) -> Result<RawPublisher> {
-        use zenoh::qos::CongestionControl;
         use zenoh_ext::AdvancedPublisherBuilderExt;
 
         use crate::{
             entity::{EndpointEntity, EndpointKind},
-            pubsub::apply_transient_local_pub,
+            pubsub::{apply_transient_local_pub, congestion_control},
             topic_name,
         };
 
@@ -609,7 +608,7 @@ impl ZNode {
         let publisher = self
             .session
             .declare_publisher((*topic_ke).clone())
-            .congestion_control(CongestionControl::Block)
+            .congestion_control(congestion_control(&entity.qos))
             .advanced();
         let publisher = apply_transient_local_pub(publisher, &entity.qos).wait()?;
 
